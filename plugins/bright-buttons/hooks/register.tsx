@@ -190,9 +190,10 @@ async function advisor($: Engine) {
 }
 
 // ↗ button: asks for a handover in a new chat (the global skill handover-next writes the handover,
-// starts the chat one letter up, carries group and pin over and archives this one). The text goes in the
-// prompt box for the person to send with Enter: a prompt a mod submits counts as the mod's, and the app
-// refuses to start a new chat on such a turn.
+// starts the chat one letter up and carries group and pin over). The text goes in the prompt box for
+// the person to send with Enter: the app starts a new chat only on the person's own words, and every
+// prompt a mod submits stays the mod's (asUser too). Tested 2026-11-30: start_session called by the mod
+// itself after the turn is refused the same way, and no API sends the box.
 const NEXT_PROMPT = 'Handover und neuer Chat (Skill handover-next).'
 async function askNext($: Engine) {
   try {
@@ -383,8 +384,8 @@ async function exportedChats($: Engine) {
 // context still free and runs its mode: compact, handover, or handover with log and clear (a right
 // click shows the modes and the compact-when-idle switch). The ids 'compact' and 'handover' stay
 // those of the cache and the context button, as the stored settings name them.
-type ButtonId = 'back' | 'advisor' | 'custom' | 'compact' | 'handover' | 'yes' | 'idle'
-const BUTTONS: readonly string[] = ['back', 'advisor', 'custom', 'compact', 'handover', 'yes', 'idle']
+type ButtonId = 'back' | 'advisor' | 'custom' | 'compact' | 'handover' | 'yes' | 'idle' | 'gpu'
+const BUTTONS: readonly string[] = ['back', 'advisor', 'custom', 'compact', 'handover', 'yes', 'idle', 'gpu']
 const MODELS = ['fable', 'opus', 'sonnet', 'haiku'] as const
 type Model = (typeof MODELS)[number]
 const MODEL_NAMES: Record<Model, string> = { fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' }
@@ -501,6 +502,12 @@ function hintText(id: ButtonId) {
   }
   if (id === 'yes') {
     return yesText()
+  }
+  if (id === 'gpu') {
+    if (!gpu.online) return 'Render-Queue offline'
+    return 'GPU ' + gpu.util + ' % · VRAM frei ' + gpu.vramFree.toFixed(1) + ' GB' + (gpu.paused ? ' · pausiert' : '') +
+      (gpu.running ? ' · läuft ' + gpu.running + ' (' + Math.floor(gpu.elapsed / 60) + ' min)' : ' · kein Render') +
+      (gpu.waiting ? ' · ' + gpu.waiting + ' wartet' : '') + ' · Rechtsklick: ' + (gpu.paused ? 'weiter' : 'Pause')
   }
   const context = contextOf.get(chatLoaded)
   return CONTEXT_MODE_NAMES[contextMode] + (context !== undefined && context > 0 ? ' · context ' + context + ' %' : '') +
@@ -639,6 +646,20 @@ function fieldOf(id: string, filled: number, symbol: string, isDot: boolean, fil
     '</svg>'
 }
 
+// The thumb, ⌾ and << on the same field as the others (30 x 28, frame only), their symbol drawn in
+// hairlines on 24 x 24 and scaled into the middle, so every button of the band has one size.
+const THUMB_PATH = THUMB.match(/ d="([^"]+)"/)?.[1] ?? ''
+const PLAIN_ICONS = {
+  yes: '<path d="' + THUMB_PATH + '"/>',
+  advisor: '<circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2"/>',
+  back: '<path d="M11.5 7L6.5 12L11.5 17M17.5 7L12.5 12L17.5 17"/>',
+} as const
+function plainField(id: keyof typeof PLAIN_ICONS) {
+  const scale = 0.8
+  return fieldOf('plain-' + id, 0, '<g transform="translate(' + (C_FIELD_W / 2 - 12 * scale) + ' ' + (C_FIELD_H / 2 - 12 * scale) + ') scale(' + scale +
+    ')" fill="none" stroke="' + C_LETTER_GREY + '" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">' + PLAIN_ICONS[id] + '</g>', false)
+}
+
 // The ice lolly's stages, hairlines on 24 x 24: whole, glaze running, sagging with a drop, a lump over a
 // puddle, and only the puddle once the cache has run out.
 const ICE_STICK = '<path d="M10.8 17.2V21.4A1.2 1.2 0 0 0 13.2 21.4V17.2"/>'
@@ -709,6 +730,72 @@ function contextField(contextPercent: number, isIdle: boolean, mode: ContextMode
         'font-size="7.5" fill="' + C_TOKENS_GREY + '">' + Math.floor(tokens / 1000) + '</text>'
       : '')
   return fieldOf('contextfield', 1 - contextPercent / 100, symbol, isIdle, fill)
+}
+
+// GPU field (render queue, C:\Users\user\.claude\tools\render_queue\rq.py on 127.0.0.1:8792): the GPU load
+// fills the field from the bottom (full = full load), grey to red; a heat symbol on top (three waves over a
+// line) whose waves flicker (mirror with every poll) from 90 % load, below the queue's length (running and
+// waiting) as small as the context field's tokens, a pause mark before it while the queue is paused. A click opens the
+// queue pane of the render-queue mod (/render-queue), a right click pauses or resumes the queue.
+const RQ_BASE = 'http://127.0.0.1:8792'
+type GpuState = { online: boolean; util: number; vramFree: number; running: string; elapsed: number; waiting: number; paused: boolean }
+let gpu: GpuState = { online: false, util: 0, vramFree: 0, running: '', elapsed: 0, waiting: 0, paused: false }
+let gpuKey = ''
+// The field shows once the queue has answered in this session: without a render queue there is none.
+let gpuSeen = false
+let gpuPhase = 1
+const GPU_FILLS: readonly (readonly [number, string])[] = [[90, '#f08a8d'], [70, '#f6b0a2'], [45, '#f7d9a3'], [20, '#d9d9d9']]
+async function pollGpu($: Engine) {
+  let next: GpuState
+  try {
+    const r = await $.http.fetch(RQ_BASE + '/status')
+    const d = JSON.parse(r.text)
+    const jobs = (d.jobs ?? []) as { state: string; name: string; elapsed?: number }[]
+    const run = jobs.find(j => j.state === 'running')
+    next = { online: true, util: Number(d.gpu?.util ?? 0), vramFree: Number(d.gpu?.free_gb ?? 0), running: run?.name ?? '',
+      elapsed: run?.elapsed ?? 0, waiting: jobs.filter(j => j.state !== 'running').length, paused: !!d.paused }
+  } catch {
+    next = { ...gpu, online: false }
+  }
+  gpu = next
+  if (next.online && !gpuSeen) {
+    gpuSeen = true
+    $.ui.invalidate('ui.render')
+  }
+  if (next.online && next.util >= 90) gpuPhase = -gpuPhase
+  const key = [next.online, Math.round(next.util / 5), next.running, next.waiting, next.paused, gpuPhase].join('|')
+  if (key !== gpuKey) {
+    gpuKey = key
+    $.ui.invalidate('ui.render')
+  }
+}
+async function gpuPost($: Engine, path: string) {
+  try {
+    await $.http.fetch(RQ_BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+  } catch {
+    $.ui.toast('Render-Queue nicht erreichbar')
+  }
+  await pollGpu($)
+}
+// The symbol: three waves over a line in hairlines; phase -1 mirrors the waves (the flicker).
+const gpuWave = (x: number, f: number) => '<path d="M' + x + ' 16C' + (x - 1.5 * f) + ' 14.2 ' + (x - 1.5 * f) + ' 12.6 ' + x + ' 10.8C' +
+  (x + 1.5 * f) + ' 9 ' + (x + 1.5 * f) + ' 7.4 ' + x + ' 5.6"/>'
+const gpuHeat = (f: number) => gpuWave(8, f) + gpuWave(12, f) + gpuWave(16, f) + '<path d="M5 19.5H19"/>'
+function gpuField() {
+  const share = gpu.online ? gpu.util / 100 : 0
+  const fill = GPU_FILLS.find(([least]) => gpu.util >= least)?.[1] ?? C_FIELD_GREY
+  const colour = gpu.online ? C_LETTER_GREY : C_PALE_GREY
+  const font = 'font-family="Segoe UI, system-ui, -apple-system, sans-serif" text-anchor="middle"'
+  // The queue's length (running and waiting), small and grey under the symbol like the context field's tokens.
+  const length = (gpu.running ? 1 : 0) + gpu.waiting
+  const queue = !gpu.online ? '–' : (gpu.paused ? '⏸' : '') + (length ? String(length) : '')
+  // With a mark below, the symbol moves up and shrinks to make room (as the context field's symbol does).
+  const scale = queue ? 0.62 : 0.8
+  const top = queue ? 1.6 : C_FIELD_H / 2 - 12 * scale
+  const symbol = '<g transform="translate(' + (C_FIELD_W / 2 - 12 * scale) + ' ' + top + ') scale(' + scale + ')" fill="none" stroke="' + colour +
+    '" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">' + gpuHeat(gpuPhase) + '</g>' +
+    (queue ? '<text x="' + (C_FIELD_W / 2) + '" y="' + (C_FIELD_H - 2.2) + '" ' + font + ' font-size="7.5" fill="' + C_TOKENS_GREY + '">' + queue + '</text>' : '')
+  return fieldOf('gpufield', share, symbol, false, fill)
 }
 
 let minutesShown = 0
@@ -907,6 +994,21 @@ async function startDetached($: Engine, line: string) {
   }
   return $.process.run(['sh', '-c', 'nohup sh -c "$0" >/dev/null 2>&1 &', line], { timeoutMs: 15000 })
 }
+// Windows: shows the page in Chrome. A tab that already shows it (found by the page's title) is selected
+// and its window brought forward; else a new tab, moved to the top of the tab list (below pinned tabs).
+// Without Chrome, Start-Process hands the URL to the default browser.
+const OPEN_CHROME_PS1 = "param([string]$Url)\n# Shows $Url in Chrome: a tab that already shows the page (by its title) is selected and its window\n# brought to the front; otherwise Chrome opens it in a new tab, which then moves to the first place.\n$ErrorActionPreference = 'Stop'\nAdd-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms\nAdd-Type @'\nusing System; using System.Runtime.InteropServices;\npublic static class BbWin {\n  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);\n  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c);\n  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);\n  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();\n  [DllImport(\"user32.dll\")] public static extern void keybd_event(byte b, byte s, uint f, UIntPtr e);\n}\n'@\n$A = [System.Windows.Automation.AutomationElement]\n$T = [System.Windows.Automation.TreeScope]\n$C = [System.Windows.Automation.ControlType]\n\nfunction Get-Chrome {\n  foreach ($p in @(\"$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe\", \"${env:ProgramFiles(x86)}\\Google\\Chrome\\Application\\chrome.exe\", \"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\")) {\n    if (Test-Path $p) { return $p }\n  }\n  return 'chrome.exe'\n}\nfunction Show-Front([IntPtr]$h) {\n  if ([BbWin]::IsIconic($h)) { [void][BbWin]::ShowWindow($h, 9) }\n  # An Alt tap lets this process hand the foreground over.\n  [BbWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)\n  [BbWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)\n  [void][BbWin]::SetForegroundWindow($h)\n}\nfunction Get-ChromeWindows {\n  $cond = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, 'Chrome_WidgetWin_1')\n  $A::RootElement.FindAll($T::Children, $cond) | Where-Object {\n    try { (Get-Process -Id $_.Current.ProcessId).ProcessName -eq 'chrome' } catch { $false }\n  }\n}\nfunction Get-Tabs($win) {\n  $cond = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::TabItem)\n  $win.FindAll($T::Descendants, $cond)\n}\n\n# The page's title, and the titles of the pages it links to on the same server (the overview's\n# /gallery is \"Highway Generations\"): a tab on any of them counts as the overview.\nfunction Get-Title([string]$u) {\n  try {\n    $c = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 $u).Content\n    if ($c -match '<title>([^<]+)</title>') { return [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim() }\n  } catch {}\n  return ''\n}\n$title = ''\n$titles = @()\ntry {\n  $page = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 $Url\n  if ($page.Content -match '<title>([^<]+)</title>') { $title = [System.Net.WebUtility]::HtmlDecode($Matches[1]).Trim(); $titles += $title }\n  $origin = ([Uri]$Url).GetLeftPart([UriPartial]::Authority)\n  $links = [regex]::Matches($page.Content, 'href=\"(/[^\"#]+)\"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique -First 8\n  foreach ($l in $links) { $linked = Get-Title ($origin + $l); if ($linked -ne '' -and $titles -notcontains $linked) { $titles += $linked } }\n} catch {}\n\nif ($titles.Count -gt 0) {\n  foreach ($win in Get-ChromeWindows) {\n    foreach ($tab in Get-Tabs $win) {\n      $name = $tab.Current.Name\n      if (@($titles | Where-Object { $name.StartsWith($_) }).Count -gt 0) {\n        try { $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } catch {\n          try { $tab.GetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern).DoDefaultAction() } catch {}\n        }\n        Show-Front ([IntPtr]$win.Current.NativeWindowHandle)\n        'focused'\n        exit 0\n      }\n    }\n  }\n}\n\n# Not open yet: a new tab (Chrome opens a window when none is open), then to the front of the tab strip.\nStart-Process -FilePath (Get-Chrome) -ArgumentList $Url\n$until = (Get-Date).AddSeconds(10)\n$win = $null\nwhile ((Get-Date) -lt $until) {\n  Start-Sleep -Milliseconds 300\n  foreach ($w in Get-ChromeWindows) {\n    $tabs = @(Get-Tabs $w)\n    $hit = $tabs | Where-Object { $title -ne '' -and $_.Current.Name.StartsWith($title) } | Select-Object -First 1\n    if ($hit) { $win = $w; $count = $tabs.Count; break }\n  }\n  if ($win) { break }\n}\nif (-not $win) { 'opened'; exit 0 }\n$h = [IntPtr]$win.Current.NativeWindowHandle\nShow-Front $h\nStart-Sleep -Milliseconds 300\nif ([BbWin]::GetForegroundWindow() -eq $h -and $count -gt 1) {\n  # Ctrl+Shift+PgUp moves the active tab one place towards the start (it stops below pinned tabs).\n  # One at a time: sent in one go, Chrome drops some.\n  try {\n    for ($i = 1; $i -lt $count; $i++) {\n      [System.Windows.Forms.SendKeys]::SendWait('^+{PGUP}')\n      Start-Sleep -Milliseconds 40\n    }\n  } catch {}\n}\n'opened'\n"
+async function openInChrome($: Engine, url: string) {
+  const temp = (await $.env.get('TEMP')) ?? 'C:\\Windows\\Temp'
+  const script = temp + '\\bright-buttons-open-chrome.ps1'
+  await $.fs.write(script, OPEN_CHROME_PS1)
+  const ran = await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Url', url], { timeoutMs: 30000 })
+  await log($, 'open chrome: exit ' + ran.exitCode + ' ' + (ran.stdout + ran.stderr).trim().slice(0, 200))
+  if (ran.exitCode !== 0) {
+    await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', "Start-Process '" + url.replace(/'/g, "''") + "'"], { timeoutMs: 15000 })
+  }
+}
+
 async function runCustom($: Engine) {
   const target = settings.customOpen.trim()
   const start = settings.customStart.trim()
@@ -943,7 +1045,11 @@ async function runCustom($: Engine) {
   }
   try {
     if (isUrl) {
-      await $.process.run(platform === 'windows' ? ['rundll32.exe', 'url.dll,FileProtocolHandler', target] : platform === 'mac' ? ['open', target] : ['xdg-open', target])
+      if (platform === 'windows') {
+        await openInChrome($, target)
+      } else {
+        await $.process.run(platform === 'mac' ? ['open', target] : ['xdg-open', target])
+      }
     } else {
       await open($, target)
     }
@@ -999,6 +1105,8 @@ async function rightClick($: Engine, id: ButtonId) {
   } else if (id === 'handover') {
     isContextMenu = !isContextMenu
     isPicking = false
+  } else if (id === 'gpu') {
+    await gpuPost($, gpu.paused ? '/resume' : '/pause')
   } else if (id === 'yes' || id === 'custom') {
     // A right click on the thumb or the custom button opens the settings.
     void openSettings($)
@@ -1033,6 +1141,9 @@ async function pressButton($: Engine, id: ButtonId) {
     await runCustom($)
   } else if (id === 'yes') {
     await sayYes($)
+  } else if (id === 'gpu') {
+    const ran = await $.command.run({ command: 'render-queue' }).catch(() => undefined)
+    if (ran === undefined) $.ui.toast('Mod render-queue nicht geladen')
   } else if (contextMode === 'compact') {
     await compact($)
   } else if (contextMode === 'full') {
@@ -1155,12 +1266,12 @@ async function handoffBand($: Engine, e: any, ui: any, middle: any) {
   }
   lastIsWorking = e.props.isWorking
   lastBack = back
-  const button = (id: ButtonId, label: string, drawing?: string) => buttonOf($, ui, id, label, drawing)
+  const button = (id: 'yes' | 'advisor' | 'back', label: string) => buttonOf($, ui, id, label, plainField(id), false, C_FIELD_W, C_FIELD_H)
   const isThumbHere = thumbFits(e.props.bodyColumns ?? 200)
 
   return (
     <Box justifyContent="flex-end" alignItems="center" gap="sm">
-      {isThumbHere && button('yes', '👍', THUMB)}
+      {isThumbHere && button('yes', '👍')}
       {!isContextMenu && (isThumbHere || hint !== undefined) && hintOf(Box, Text, isThumbHere)}
       {!isMenu && middle}
       {!isMenu && back !== undefined && button('back', '<<')}
@@ -1174,6 +1285,7 @@ async function handoffBand($: Engine, e: any, ui: any, middle: any) {
       {cfg.advisor && !isContextMenu && button('advisor', '⌾')}
       {!isMenu && settings.custom && buttonOf($, ui, 'custom', settings.customName.trim() || 'Custom',
         customField(customIcon(), isCustomStarting), false, C_FIELD_W, C_FIELD_H)}
+      {!isMenu && gpuSeen && buttonOf($, ui, 'gpu', 'GPU', gpuField(), false, C_FIELD_W, C_FIELD_H)}
       {!isMenu && cfg.compact && buttonOf($, ui, 'compact', 'Cache', cacheField(e.props.isWorking && cfg.compact ? cfg.cacheMinutes : minutesLeft, isAutoRenew, isExpired), false, C_FIELD_W, C_FIELD_H)}
       {/* After a right click on the context button: its modes, the chosen one at full strength, and the
           compact-when-idle switch. */}
@@ -1783,7 +1895,8 @@ async function open($: Engine, path: string) {
 // Preview of the newest image among the buttons, drawn as a small Svg in the band.
 // ffmpeg makes a small PNG in the temp folder; render only reads the cache, the work runs after it.
 const THUMB_HEIGHT = 72
-const THUMB_DRAWN = 30
+// As high as the band's fields (C_FIELD_H, 28), so previews and buttons stand in one line.
+const THUMB_DRAWN = C_FIELD_H
 const thumbs = new Map<string, { jpg: string; width: number; height: number }>()
 const thumbsPending = new Set<string>()
 const thumbsFailed = new Set<string>()
@@ -2366,6 +2479,8 @@ export const register: Register = on => {
     await $.command.register({ name: 'bright-buttons', description: 'Settings of the bright buttons: programs, band, thumb, advisor, compact, handover, language' })
     await registerCommands($)
     await loadSettings($)
+    $.clock.every(3000, () => void pollGpu($))
+    void pollGpu($)
     return next(e)
   })
 
@@ -2524,6 +2639,23 @@ export const register: Register = on => {
   // The band: the thumb at the left end, the paths, then ⌾, C and H (handoff.tsx). A survey or choice
   // box holds the band: the paths go on a row above it, the box stays untouched, the other buttons wait.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const started = Date.now()
+    try {
+      const drawn = await drawBand($, e, next)
+      const took = Date.now() - started
+      if (took > 1000 || !bandLogged) {
+        bandLogged = true
+        await log($, 'band drawn in ' + took + ' ms')
+      }
+      return drawn
+    } catch (error) {
+      await log($, 'band error: ' + String((error as any)?.stack ?? error).slice(0, 600))
+      return next(e)
+    }
+  })
+}
+
+async function drawBand($: Engine, e: any, next: any): Promise<any> {
     await syncBase($)
     await loadSettings($)
     const ui = $.ui.resolve(e) as any
@@ -2629,6 +2761,8 @@ export const register: Register = on => {
       }
       const preview = previewOf(path, i)
       const look = preview ?? iconOf(path, i) ?? <Text key={'look-' + i}>{dotFor(path)}</Text>
+      // No height or alignItems on the slot: a fixed height with the absolute hit region over it blew
+      // the band up to an empty grey box in chats with paths (2026-12-02).
       return (
         <Box key={'slot-' + i} position="relative" flexShrink={0} marginLeft="xs" marginRight={preview === null ? 'xs' : undefined}>
           {look}
@@ -2711,5 +2845,5 @@ export const register: Register = on => {
       )
     }
     return handoffBand($, e, ui, buttons)
-  })
 }
+let bandLogged = false
