@@ -117,12 +117,12 @@ The advisor model, auto-renew and compact when idle are set per chat: a new chat
 
 A right click on the thumb or `/bright-buttons` opens the settings.
 
-**Handover & New Chat** needs a skill named `handover-next` (not part of the mod): it writes the handover file, starts a new chat named one letter up (`… [B]` → `… [C]`) in the same group, pinned only if the old chat is, and the new chat reads the handover and asks with buttons whether the old chat is archived, unpinned or left as it is. The sparkle only fills the prompt box, since the desktop app does not start a new chat from a message a mod sent.
+**Handover & New Chat** needs a skill named `handover-next` (not part of the mod): it writes the handover file, starts a new chat named one letter up (`… [b]` → `… [c]`, lower case; an old `… [B]` goes on as `… [c]`) in the same group, pinned only if the old chat is, and the new chat reads the handover and asks with buttons whether the old chat is archived, unpinned or left as it is. The sparkle only fills the prompt box, since the desktop app does not start a new chat from a message a mod sent.
 
 The full handover, **Handover, Log & Clear** (Windows), is hidden in the menu for now. It:
 1. exports the chat as `.txt` and `.pdf` to `Documents\Claude Handoffs`,
 2. has a handover written and saves it as `….handoff.md` beside the export,
-3. renames the chat `… [A]`, clears it with `/clear` and starts it as `… [B]` with the handover (kept on disk until the new chat has it, so a restarted chat still gets it),
+3. renames the chat `… [a]`, clears it with `/clear` and starts it as `… [b]` with the handover (kept on disk until the new chat has it, so a restarted chat still gets it),
 4. shows a `<<` button in the new chat that opens the old chat's PDF.
 
 While a reply runs, the handover modes wait until it is done. If `/compact` does not work, a short message appears.

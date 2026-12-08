@@ -5,7 +5,7 @@ import type { EngineInterface as Engine, Register } from 'claude-code'
 // below draw the band and the settings pane; cfg holds what the settings decide for these buttons.
 
 const SESSIONS = 'ccd_session_mgmt'
-const VERSION = /\s\[([A-Z])\]\s*$/
+const VERSION = /\s\[([A-Za-z])\]\s*$/
 const AFTER_CLEAR_MS = 2000
 const IMPORT_MAX_CHARS = 200000
 const IMPORT_PANE = 'import-chat'
@@ -252,9 +252,10 @@ async function handoff($: Engine, isWorking: boolean) {
 
     const match = VERSION.exec(title)
     const base = match ? title.slice(0, match.index) : title
-    const letter = match?.[1] ?? 'A'
+    // Letters are lower case since 2026-12-08; an old upper-case one goes on in lower case ([B] -> [c]).
+    const letter = (match?.[1] ?? 'a').toLowerCase()
     const next = String.fromCharCode(letter.charCodeAt(0) + 1)
-    const oldTitle = match ? title : `${base} [A]`
+    const oldTitle = match ? title : `${base} [a]`
     const newTitle = `${base} [${next}]`
 
     // 1. Export the whole conversation, before compaction shortens it.
