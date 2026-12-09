@@ -820,7 +820,7 @@ async function openChat($: Engine, chat: Chat) {
 // The waiting chats as small tabs, rounded at the top, that rise slowly from behind the band
 // (like whack-a-mole in slow motion), each in the colour of its urgency (2026-12-09). The tab is
 // an SVG with a one-time SMIL rise; after the rise it is drawn still, so a redraw does not replay it.
-const TAB_H = 13
+const TAB_H = 12
 const TAB_FONT = 7.5
 const TAB_RISE_S = 1.8
 const TAB_STAGGER_S = 0.25
@@ -831,7 +831,9 @@ const TAB_FILLS: Record<string, [string, string]> = {
   idle: ['#dedede', '#5c5c5c'], working: ['#ececec', '#8a8a8a'],
 }
 const TAB_STUB_W = 16
-const TAB_STUB_H = 6
+const TAB_STUB_H = 10
+// The corner radius at the top (round looked best, 2026-12-09).
+const TAB_R = 3
 const isLoud = (state: string) => state === 'needs_input' || state === 'failed'
 let chatHovered: string | undefined
 const tabSince = new Map<string, number>()
@@ -852,8 +854,8 @@ function tabSource(key: string, text: string, state: string, order: number, now:
   const start = isRising ? ' transform="translate(0 ' + (h + 1) + ')"' : ''
   return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">' +
     '<g' + start + '>' + rise +
-    '<path d="M0 ' + h + 'V3Q0 0 3 0H' + (w - 3) + 'Q' + w + ' 0 ' + w + ' 3V' + h + 'Z" fill="' + fill + '"/>' +
-    (text === '' ? '' : '<text x="' + w / 2 + '" y="' + (h - 3.6) + '" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="' +
+    '<path d="M0 ' + h + 'V' + TAB_R + 'Q0 0 ' + TAB_R + ' 0H' + (w - TAB_R) + 'Q' + w + ' 0 ' + w + ' ' + TAB_R + 'V' + h + 'Z" fill="' + fill + '"/>' +
+    (text === '' ? '' : '<text x="' + w / 2 + '" y="' + (h - 3.1) + '" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="' +
     TAB_FONT + '" fill="' + ink + '">' + xmlText(text) + '</text>') + '</g></svg>'
 }
 
