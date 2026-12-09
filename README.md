@@ -111,6 +111,8 @@ Four buttons (five with a render queue) on the right of the band and a thumb at 
 | thumb | sends its text in the chosen language, as if you had typed it | opens the settings |
 | GPU (heat waves) | opens the pane of the `render-queue` mod (`/render-queue`) | pauses or resumes the queue. The field shows only where a local render queue answers on `127.0.0.1:8792`: the GPU load fills it from the bottom, grey to red, the waves flicker from 90 %, `+N` counts waiting jobs, `⏸` marks a paused queue |
 
+**Waiting chats.** Above the band, small tabs rounded at the top rise slowly from behind it, one for each other chat that waits for you (from the app's session list, every 4 s). A chat that waits for an answer or approval is a red tab with its name; one that failed is dark red. Finished chats (pale apricot while unread, grey once read, only those active in the last 3 hours) and a stub for the chats still working only peek out and pop up with their name under the pointer. A click opens the chat by its `claude://` link.
+
 When the band gets narrow, the thumb goes first.
 
 The advisor model, auto-renew and compact when idle are set per chat: a new chat starts with the settings' advisor model and both off. The context mode stays from chat to chat. Claude Code's own auto-compact setting is left alone.

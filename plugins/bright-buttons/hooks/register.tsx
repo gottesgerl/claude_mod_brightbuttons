@@ -770,6 +770,157 @@ async function pollGpu($: Engine) {
     $.ui.invalidate('ui.render')
   }
 }
+// The other chats that wait for the user (2026-12-09): list_sessions every 4 s, shown as a row above the
+// band; a click opens the chat by its claude:// link. Redrawn only on a change (see the grey box).
+type Chat = { id: string; title: string; state: string; link: string }
+let chats: Chat[] = []
+let chatsWorking = 0
+let chatsKey = ''
+const CHAT_IDLE_HOURS = 3
+const CHAT_ORDER = ['needs_input', 'failed', 'unread', 'idle']
+const CHAT_COLOURS: Record<string, string> = { needs_input: '#e5484d', failed: '#e5484d', unread: '#f5821f', idle: '#9a9a9a' }
+const CHAT_MARKS: Record<string, string> = { needs_input: '●', failed: '✗', unread: '●', idle: '○' }
+const CHAT_TIPS: Record<string, string> = { needs_input: 'wartet auf Eingabe', failed: 'Fehler', unread: 'fertig, ungelesen', idle: 'fertig' }
+const CHAT_TITLE_MAX = 30
+
+async function pollChats($: Engine) {
+  let rows: any[]
+  try {
+    rows = JSON.parse(textOf(await $.mcp.call(SESSIONS, 'list_sessions', { limit: 40 })))
+    if (!Array.isArray(rows)) return
+  } catch {
+    return
+  }
+  const now = Date.now()
+  const shown = rows
+    .filter(r => r.live && !r.isArchived && !r.sideChat && CHAT_ORDER.includes(r.state) &&
+      (r.state !== 'idle' || now - Date.parse(r.lastActivityAt ?? '') < CHAT_IDLE_HOURS * 3600000))
+    .sort((a, b) => CHAT_ORDER.indexOf(a.state) - CHAT_ORDER.indexOf(b.state))
+    .map(r => ({ id: String(r.sessionId), title: String(r.title ?? 'Chat'), state: String(r.state), link: String(r.link ?? '') }))
+  const working = rows.filter(r => r.live && r.state === 'working').length
+  const key = JSON.stringify([shown, working])
+  if (key !== chatsKey) {
+    chatsKey = key
+    chats = shown
+    chatsWorking = working
+    $.ui.invalidate('ui.render')
+  }
+}
+
+async function openChat($: Engine, chat: Chat) {
+  if (chat.link === '') {
+    $.ui.toast('Kein Link für "' + chat.title + '", bitte in der Sidebar öffnen.')
+    return
+  }
+  const ran = await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    "Start-Process '" + chat.link.replace(/'/g, "''") + "'"], { timeoutMs: 15000 })
+  await log($, 'open chat ' + chat.id + ': exit ' + ran.exitCode + ' ' + ran.stderr.trim().slice(0, 200))
+}
+
+// The waiting chats as small tabs, rounded at the top, that rise slowly from behind the band
+// (like whack-a-mole in slow motion), each in the colour of its urgency (2026-12-09). The tab is
+// an SVG with a one-time SMIL rise; after the rise it is drawn still, so a redraw does not replay it.
+const TAB_H = 13
+const TAB_FONT = 7.5
+const TAB_RISE_S = 1.8
+const TAB_STAGGER_S = 0.25
+// Only a chat that waits for an answer is red and named; the rest are pale stubs that peek out a little
+// and pop up with their name while the pointer is over them (2026-12-09, the full tabs drew too much eye).
+const TAB_FILLS: Record<string, [string, string]> = {
+  needs_input: ['#e5484d', '#ffffff'], failed: ['#b4232a', '#ffffff'], unread: ['#efc9a6', '#7a4a1e'],
+  idle: ['#dedede', '#5c5c5c'], working: ['#ececec', '#8a8a8a'],
+}
+const TAB_STUB_W = 16
+const TAB_STUB_H = 6
+const isLoud = (state: string) => state === 'needs_input' || state === 'failed'
+let chatHovered: string | undefined
+const tabSince = new Map<string, number>()
+const xmlText = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const tabWidth = (text: string) => text === '' ? TAB_STUB_W : Math.ceil(text.length * TAB_FONT * 0.56) + 10
+
+function tabSource(key: string, text: string, state: string, order: number, now: number, h: number) { // h: height, no JSX here
+  const [fill, ink] = TAB_FILLS[state] ?? ['#d9d9d9', '#5c5c5c']
+  const w = tabWidth(text)
+  const since = tabSince.get(key) ?? now
+  if (!tabSince.has(key)) tabSince.set(key, now)
+  const delay = order * TAB_STAGGER_S
+  const isRising = now - since < (TAB_RISE_S + delay) * 1000 + 500
+  const rise = isRising
+    ? '<animateTransform attributeName="transform" type="translate" from="0 ' + (h + 1) + '" to="0 0" begin="' + delay +
+      's" dur="' + TAB_RISE_S + 's" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines="0.15 0.7 0.25 1"/>'
+    : ''
+  const start = isRising ? ' transform="translate(0 ' + (h + 1) + ')"' : ''
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">' +
+    '<g' + start + '>' + rise +
+    '<path d="M0 ' + h + 'V3Q0 0 3 0H' + (w - 3) + 'Q' + w + ' 0 ' + w + ' 3V' + h + 'Z" fill="' + fill + '"/>' +
+    (text === '' ? '' : '<text x="' + w / 2 + '" y="' + (h - 3.6) + '" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="' +
+    TAB_FONT + '" fill="' + ink + '">' + xmlText(text) + '</text>') + '</g></svg>'
+}
+
+function chatRow($: Engine, ui: any, columns: number) {
+  const { Box, Button, Text, Svg, Client } = ui
+  if (chats.length === 0 && chatsWorking === 0) return null
+  const short = (t: string) => t.length > CHAT_TITLE_MAX ? t.slice(0, CHAT_TITLE_MAX - 1) + '…' : t
+  const now = Date.now()
+  // Forget tabs that are gone, so a chat that comes back rises again.
+  const live = new Set(chats.map(chat => chat.id + '|' + chat.state))
+  for (const key of [...tabSince.keys()]) {
+    if (key !== 'working' && !live.has(key)) tabSince.delete(key)
+  }
+  if (chatsWorking === 0) tabSince.delete('working')
+  if (Svg === undefined || Client === undefined) {
+    return (
+      <Box key="chat-row" justifyContent="flex-end" alignItems="center" gap="sm">
+        {chats.map(chat => (
+          <Button key={'chat-' + chat.id} plain onPress={() => {
+            $.clock.after(0, () => void openChat($, chat))
+          }}>
+            <Text color={CHAT_COLOURS[chat.state]}>{CHAT_MARKS[chat.state]} </Text>
+            <Text dimColor={chat.state === 'idle'}>{short(chat.title)}</Text>
+          </Button>
+        ))}
+        {chatsWorking > 0 && <Text key="chat-working" dimColor>· {chatsWorking} arbeiten</Text>}
+      </Box>
+    )
+  }
+  const workingText = chatsWorking + ' arbeiten'
+  const shownText = (region: string, text: string, state: string) => isLoud(state) || chatHovered === region ? text : ''
+  let room = columns * COLUMN_PIXELS - 24 - (chatsWorking > 0 ? TAB_STUB_W + 4 : 0)
+  const fit: Chat[] = []
+  for (const chat of chats) {
+    room -= tabWidth(shownText(CHAT_REGION + chat.id, short(chat.title), chat.state)) + 4
+    if (room < 0 && fit.length > 0) break
+    fit.push(chat)
+  }
+  const rest = chats.length - fit.length
+  const tab = (key: string, title: string, state: string, order: number, region?: string) => {
+    const text = region === undefined ? title : shownText(region, title, state)
+    // Not `h`: that is the JSX factory here.
+    const tall = text === '' ? TAB_STUB_H : TAB_H
+    return (
+    <Box key={'tab-' + key} position="relative" flexShrink={0} marginLeft="xs">
+      <Svg key={'tab-look-' + key} source={tabSource(key, text, state, order, now, tall)} alt={title} width={tabWidth(text)} height={tall} />
+      {region !== undefined && (
+        <Box key={'tab-over-' + key} position="absolute" top={0} left={0} right={0} bottom={0}>
+          <Client key={'tab-hit-' + key} module="./hit.tsx" props={{ path: region, label: ' ' }} width="100%" height="100%" />
+        </Box>
+      )}
+    </Box>
+    )
+  }
+  return (
+    <Box key="chat-row" justifyContent="flex-end" alignItems="flex-end" marginRight="sm" marginBottom="sm">
+      {/* A clear strut as tall as a named tab, so the row keeps its height when a stub pops up (no fixed
+          height on the Box: that blew the band up to a grey box once). */}
+      <Svg key="tab-strut" source={'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="' + TAB_H + '"/>'} alt="" width={1} height={TAB_H} />
+      {fit.map((chat, i) => tab(chat.id + '|' + chat.state, short(chat.title), chat.state, i, CHAT_REGION + chat.id))}
+      {rest > 0 && tab('rest', '+' + rest, 'idle', fit.length)}
+      {chatsWorking > 0 && tab('working', workingText, 'working', fit.length + 1, CHAT_REGION + 'working')}
+    </Box>
+  )
+}
+const CHAT_REGION = 'chat:'
+
 async function gpuPost($: Engine, path: string) {
   try {
     await $.http.fetch(RQ_BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
@@ -1269,8 +1420,9 @@ async function handoffBand($: Engine, e: any, ui: any, middle: any) {
   lastBack = back
   const button = (id: 'yes' | 'advisor' | 'back', label: string) => buttonOf($, ui, id, label, plainField(id), false, C_FIELD_W, C_FIELD_H)
   const isThumbHere = thumbFits(e.props.bodyColumns ?? 200)
+  const waiting = chatRow($, ui, e.props.bodyColumns ?? 200)
 
-  return (
+  const band = (
     <Box justifyContent="flex-end" alignItems="center" gap="sm">
       {isThumbHere && button('yes', '👍')}
       {!isContextMenu && (isThumbHere || hint !== undefined) && hintOf(Box, Text, isThumbHere)}
@@ -1302,6 +1454,13 @@ async function handoffBand($: Engine, e: any, ui: any, middle: any) {
         </Box>
       )}
       {!isPicking && cfg.handover && buttonOf($, ui, 'handover', CONTEXT_LETTERS[contextMode], contextField(contextOf.get(id) ?? 0, isIdleCompact, contextMode, tokensOf.get(id)), false, C_FIELD_W, C_FIELD_H)}
+    </Box>
+  )
+  if (waiting === null) return band
+  return (
+    <Box flexDirection="column" alignItems="stretch">
+      {waiting}
+      {band}
     </Box>
   )
 }
@@ -2482,6 +2641,8 @@ export const register: Register = on => {
     await loadSettings($)
     $.clock.every(3000, () => void pollGpu($))
     void pollGpu($)
+    $.clock.every(4000, () => void pollChats($))
+    void pollChats($)
     return next(e)
   })
 
@@ -2518,6 +2679,20 @@ export const register: Register = on => {
     }
     // A left click on a page arrow moves the band by one path; the rest of its posts are dropped
     // (a middle-button drag over it pages as over a path).
+    // A tab of a waiting chat: a left click opens that chat, the rest is dropped.
+    if (path.startsWith(CHAT_REGION)) {
+      const chat = chats.find(one => CHAT_REGION + one.id === path)
+      if (data?.action === 'open' && chat !== undefined) {
+        $.clock.after(0, () => void openChat($, chat))
+      } else if (data?.action === 'enter' && chatHovered !== path) {
+        chatHovered = path
+        $.ui.invalidate('ui.render')
+      } else if (data?.action === 'leave' && chatHovered === path) {
+        chatHovered = undefined
+        $.ui.invalidate('ui.render')
+      }
+      return {}
+    }
     if (path === PAGE_NEWER || path === PAGE_OLDER) {
       if (data?.action === 'open') {
         skipped = path === PAGE_NEWER ? Math.max(0, skipped - 1) : Math.min(skippedMax, skipped + 1)
