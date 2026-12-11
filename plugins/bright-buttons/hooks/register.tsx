@@ -2109,6 +2109,12 @@ const ICONS: { test: (path: string) => boolean; draw: (colour: string) => string
       `<circle cx="12" cy="12.5" r="9" fill="${c}" mask="url(#spiral)"/>`,
   },
   {
+    // A Substance Painter or Designer file (.spp, .sbsar, .sbs, .spt, .spsm): a disc with a paint drop cut out of it.
+    test: path => /\.(spp|sbsar|sbs|spt|spsm)$/i.test(path),
+    draw: c =>
+      disc(c, `<path stroke-width="0.5" stroke-linejoin="round" d="M12 6.3 C12 6.3 7.9 10.9 7.9 14.1 a4.1 4.1 0 0 0 8.2 0 C16.1 10.9 12 6.3 12 6.3z"/>`),
+  },
+  {
     // A Python or other script: curly braces (a single > looked like the band's page arrow).
     test: path => /\.(pyw?|ps1|psm1|sh|bat|cmd|js|mjs|cjs|ts|tsx|jsx)$/i.test(path),
     draw: c =>
