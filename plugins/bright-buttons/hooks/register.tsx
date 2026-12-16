@@ -1091,6 +1091,153 @@ async function sayYes($: Engine) {
   }
 }
 
+// The thumb's right click: a list of answers above the thumb, to tick several; Send puts them into the
+// chat as one message. An answer has a short name (what the list shows) and a text (what is sent, of
+// several lines if need be); with no text the name is sent, with no name the text's first line shows.
+// The list is the settings' answers, else these defaults (the first is the thumb's own text).
+const MORE_ANSWERS: Partial<Record<Language, string[]>> = {
+  en: ['No, thanks', 'Go on', 'Show me first', 'Do it step by step'],
+  de: ['Nein, danke', 'Weiter', 'Zeig es mir erst', 'Mach es Schritt für Schritt'],
+}
+type Answer = { name: string; text: string }
+const answerList = (): Answer[] =>
+  settings.answerItems.length > 0
+    ? settings.answerItems
+    : [yesText(), ...(MORE_ANSWERS[cfg.language] ?? MORE_ANSWERS.en ?? [])].map(text => ({ name: text, text: '' }))
+const answerShown = (one: Answer) => {
+  const text = one.name.trim() || one.text.trim().split('\n')[0] || ''
+  return text.length > 60 ? text.slice(0, 59) + '…' : text
+}
+const answerSent = (one: Answer) => one.text.trim() || one.name.trim()
+// An answer longer than this, or of several lines, gets a short name for the list.
+const NAME_FROM = 40
+const isLongAnswer = (text: string) => text.length > NAME_FROM || text.includes('\n')
+// What the settings pane holds while it is typed (not yet saved), per answer; saves clear them.
+const draftText = new Map<number, string>()
+const draftName = new Map<number, string>()
+let draftRound = 0
+// The long answers whose text is unfolded in the settings pane.
+const openedAnswers = new Set<number>()
+// The list as the pane shows it: the saved answers with what is typed over them.
+const currentList = (): Answer[] => answerList().map((at, i) => ({
+  name: draftName.get(i) ?? at.name,
+  text: draftText.get(i) ?? (at.text.trim() || at.name.trim()),
+}))
+// The settings keep every typed change after a short pause, with no button: quietly, so the pane
+// is not drawn anew under the typing.
+let answerTimer: { cancel: () => void } | undefined
+async function commitAnswers($: Engine) {
+  answerTimer?.cancel()
+  answerTimer = undefined
+  const list = currentList().map(one => {
+    const text = one.text.trim() || one.name.trim()
+    return { name: isLongAnswer(text) ? one.name.trim() : '', text }
+  })
+  draftText.clear()
+  draftName.clear()
+  settings = { ...settings, answerItems: list }
+  await $.store.set('settings', settings)
+}
+function answersSoon($: Engine) {
+  answerTimer?.cancel()
+  answerTimer = $.clock.after(700, () => void commitAnswers($))
+}
+let isAnswering = false
+let newAnswer = { name: '', text: '' }
+let pickedAnswers = new Set<number>()
+// The answers the settings pane edited: an empty one is dropped.
+async function saveAnswers($: Engine, list: Answer[]) {
+  // A name only belongs to a long answer; a short one is its own name. An old answer of a name alone is its text now.
+  const clean = list
+    .map(one => {
+      const text = one.text.trim() || one.name.trim()
+      return { name: isLongAnswer(text) ? one.name.trim() : '', text }
+    })
+    .filter(one => one.text !== '')
+  draftText.clear()
+  draftName.clear()
+  openedAnswers.clear()
+  draftRound++
+  await saveSettings($, { answerItems: clean })
+}
+async function addAnswer($: Engine) {
+  const one = { ...newAnswer }
+  newAnswer = { name: '', text: '' }
+  if (one.text.trim() === '') {
+    return
+  }
+  await saveAnswers($, [...currentList(), one])
+}
+async function openAnswers($: Engine) {
+  await loadSettings($)
+  isAnswering = !isAnswering
+  isPicking = false
+  isContextMenu = false
+  pickedAnswers = new Set()
+  $.ui.invalidate('ui.render')
+}
+async function sendAnswers($: Engine) {
+  const texts = answerList().filter((_, i) => pickedAnswers.has(i)).map(answerSent)
+  if (texts.length === 0) {
+    $.ui.toast('Tick an answer first.')
+    return
+  }
+  isAnswering = false
+  $.ui.invalidate('ui.render')
+  try {
+    await $.prompt.submit({ text: texts.join(texts.some(text => text.includes('\n')) ? '\n\n' : '\n'), asUser: true })
+  } catch (error) {
+    $.ui.toast('Senden ging nicht: ' + String(error).slice(0, 200))
+  }
+}
+
+// The Translate button of the thumb tab: the thumb's text and every answer (name and text) go to a small
+// model in one call and come back in the chosen language; the words that are not text stay as they are.
+let isTranslating = false
+async function translateAnswers($: Engine) {
+  if (isTranslating) {
+    return
+  }
+  const language = settings.language
+  const own = settings.thumbTexts[language]?.trim()
+  const other = Object.values(settings.thumbTexts).find(text => (text ?? '').trim() !== '')
+  const source = {
+    thumb: own || other?.trim() || YES.en,
+    answers: answerList().map(one => ({ name: one.name, text: one.text })),
+  }
+  isTranslating = true
+  $.ui.invalidate('ui.render')
+  try {
+    const reply = await $.model.complete({
+      model: 'haiku',
+      maxTokens: 4000,
+      prompt: 'Translate every string value of this JSON into ' + LANGUAGE_NAMES[language] + ' (' + language + '). ' +
+        'Keep the structure, the keys, the order, the line breaks and any code, paths, names and numbers as they are; empty strings stay empty. ' +
+        'Reply with the JSON only.\n\n' + JSON.stringify(source),
+    })
+    if (!reply.isAnswered) {
+      $.ui.toast('Translate ging nicht: ' + String((reply as any).reason ?? 'no answer'))
+      return
+    }
+    const found = /\{[\s\S]*\}/.exec(reply.text)
+    const done = found === null ? undefined : JSON.parse(found[0])
+    if (typeof done?.thumb !== 'string' || !Array.isArray(done?.answers) || done.answers.length !== source.answers.length) {
+      $.ui.toast('Translate: the answer did not fit, nothing changed.')
+      return
+    }
+    await saveSettings($, {
+      thumbTexts: { ...settings.thumbTexts, [language]: done.thumb.trim() },
+      answerItems: done.answers.map((one: any) => ({ name: String(one?.name ?? ''), text: String(one?.text ?? '') })),
+    })
+    $.ui.toast('Translated into ' + LANGUAGE_NAMES[language] + '.')
+  } catch (error) {
+    $.ui.toast('Translate ging nicht: ' + String(error).slice(0, 150))
+  } finally {
+    isTranslating = false
+    $.ui.invalidate('ui.render')
+  }
+}
+
 // The idle or cache figures changed in the settings: running waits start over with them.
 function idleChanged($: Engine) {
   if (idleTimer !== undefined || renewTimer !== undefined) {
@@ -1261,8 +1408,12 @@ async function rightClick($: Engine, id: ButtonId) {
     isPicking = false
   } else if (id === 'gpu') {
     await gpuPost($, gpu.paused ? '/resume' : '/pause')
-  } else if (id === 'yes' || id === 'custom') {
-    // A right click on the thumb or the custom button opens the settings.
+  } else if (id === 'yes') {
+    // A right click on the thumb picks several answers; a middle click opens the settings.
+    void openAnswers($)
+  } else if (id === 'custom') {
+    // A right click on the custom button opens the settings.
+    settingsTab = 'buttons'
     void openSettings($)
   }
   $.ui.invalidate('ui.render')
@@ -1277,6 +1428,9 @@ async function middleClick($: Engine, id: ButtonId) {
   } else if (id === 'handover') {
     const at = SHOWN_MODES.indexOf(contextMode)
     await pickContextMode($, SHOWN_MODES[(at + 1) % SHOWN_MODES.length] ?? 'handover')
+  } else if (id === 'yes') {
+    settingsTab = 'thumb'
+    void openSettings($)
   }
 }
 
@@ -1458,9 +1612,34 @@ async function handoffBand($: Engine, e: any, ui: any, middle: any) {
       {!isPicking && cfg.handover && buttonOf($, ui, 'handover', CONTEXT_LETTERS[contextMode], contextField(contextOf.get(id) ?? 0, isIdleCompact, contextMode, tokensOf.get(id)), false, C_FIELD_W, C_FIELD_H)}
     </Box>
   )
-  if (waiting === null) return band
+  // After a right click on the thumb: the answers to tick, in a box above the thumb at the band's left.
+  const answerBox = !isAnswering || !cfg.thumb ? null : (
+    <Box key="answers" flexDirection="column" alignItems="flex-start" marginBottom="sm">
+      {answerList().map((one, i) => answerShown(one) === '' ? null : (
+        <Button key={'answer-' + i} plain dimColor={!pickedAnswers.has(i)} label={(pickedAnswers.has(i) ? '☑ ' : '☐ ') + answerShown(one)} onPress={() => {
+          if (pickedAnswers.has(i)) pickedAnswers.delete(i)
+          else pickedAnswers.add(i)
+          $.ui.invalidate('ui.render')
+        }} />
+      ))}
+      <Box flexDirection="row" gap="md">
+        <Button key="answers-send" label="Send" onPress={() => $.clock.after(0, () => void sendAnswers($))} />
+        <Button key="answers-close" plain dimColor label="Cancel" onPress={() => {
+          isAnswering = false
+          $.ui.invalidate('ui.render')
+        }} />
+        <Button key="answers-edit" plain dimColor label="✎ edit" onPress={() => {
+          isAnswering = false
+          settingsTab = 'thumb'
+          $.clock.after(0, () => void openSettings($))
+        }} />
+      </Box>
+    </Box>
+  )
+  if (waiting === null && answerBox === null) return band
   return (
     <Box flexDirection="column" alignItems="stretch">
+      {answerBox}
       {waiting}
       {band}
     </Box>
@@ -1776,12 +1955,15 @@ type Settings = {
   customIcon: CustomIcon
   customOpen: string
   customStart: string
+  // The answers of the thumb's right-click list; empty, the defaults. Before 0.18 one string, split at |.
+  answerItems: { name: string; text: string }[]
+  answers?: string
 }
 const DEFAULTS: Settings = {
   folderApp: '', mediaApp: '', threeDApp: '', previews: true, symbols: true, textRoom: 10,
   thumb: true, advisor: false, compact: true, handover: true,
   idleMinutes: 55, idlePercent: 50, cacheMinutes: 60, renewLead: 1, renewMax: 2, language: 'en', advisorModel: 'opus', thumbTexts: {},
-  custom: false, customName: '', customIcon: 'play', customOpen: '', customStart: '',
+  custom: false, customName: '', customIcon: 'play', customOpen: '', customStart: '', answerItems: [],
 }
 let settings: Settings = { ...DEFAULTS }
 let isSettingsLoaded = false
@@ -1815,6 +1997,10 @@ async function loadSettings($: Engine) {
       settings.thumbTexts = { [settings.language]: settings.thumbText }
     }
     delete settings.thumbText
+    if (typeof settings.answers === 'string' && settings.answers !== '' && settings.answerItems.length === 0) {
+      settings.answerItems = settings.answers.split('|').map(part => ({ name: part.trim(), text: '' })).filter(one => one.name !== '')
+    }
+    delete settings.answers
   } catch {
     settings = { ...DEFAULTS }
   }
@@ -2387,7 +2573,7 @@ const INFO = {
   previews: 'Small previews of images and videos on their path buttons.',
   symbols: 'A symbol for the file type on each path button.',
   textRoom: 'How many characters the hover text in the band keeps at least.',
-  thumb: 'The thumb sends a short answer as if you had typed it, in the language of the flag. Each language keeps its own text; empty, its default. A right click on the thumb opens these settings.',
+  thumb: 'The thumb sends a short answer as if you had typed it, in the language of the flag. Each language keeps its own text; empty, its default. A right click on the thumb opens a pane to tick several answers (set them under "Answers", separated by |); a middle click opens these settings.',
   advisor: '⌾ runs /advisor. The model here is the one of new chats; a right click on ⌾ changes it for one chat.',
   compact: 'The cache button: its grey field is the prompt cache\'s time left and the ice lolly melts with it; run out, only a puddle and zz are left. A click renews the cache now; a right click turns auto-renew on or off for this chat (a red dot).',
   handover: 'The context button: its field is the context still free, grey up to 25 % used, then pale blue, from 50 % yellow, from 75 % red. A click runs its mode; a right click shows the modes (Compact, Handover, Handover & New Chat) and the switch for compact when idle (a red dot).',
@@ -2461,6 +2647,12 @@ function settingsMessage($: Engine, data: { action?: string; id?: string } | und
   return false
 }
 
+// The settings pane's tabs.
+const SETTINGS_TABS = ['band', 'buttons', 'thumb', 'timings'] as const
+type SettingsTab = (typeof SETTINGS_TABS)[number]
+const TAB_NAMES: Record<SettingsTab, string> = { band: 'Band', buttons: 'Buttons', thumb: 'Thumb', timings: 'Timings' }
+let settingsTab: SettingsTab = 'band'
+
 function settingsPane($: Engine, ui: any, found: string[]) {
   const { Box, Text, Input, Button, Select, Svg, Client } = ui
   const isDrawn = Svg !== undefined && Client !== undefined
@@ -2520,15 +2712,29 @@ function settingsPane($: Engine, ui: any, found: string[]) {
 
   return (
     <Box flexDirection="column" gap="md">
+      <Box key="tabs" flexDirection="row" gap="md">
+        {SETTINGS_TABS.map(one => (
+          <Button key={'tab-' + one} plain dimColor={one !== settingsTab} label={TAB_NAMES[one]} onPress={() => {
+            settingsTab = one
+            $.ui.invalidate('ui.render')
+          }} />
+        ))}
+      </Box>
+      {settingsTab === 'band' && (
+        <Box key="tab-band" flexDirection="column" gap="md">
       {row('h-programs', <Text key="t" bold>Programs</Text>, info('programs'))}
       {infoText(['programs'], found.length > 0 ? ' Found: ' + found.join(' · ') : '')}
       {program('folderApp', 'Folders')}
       {program('mediaApp', 'Images and videos')}
       {program('threeDApp', '3D files')}
-
-      <Text bold>Buttons</Text>
       {row('band', toggle('previews', 'Previews'), toggle('symbols', 'File symbols'))}
       {infoText(['previews', 'symbols'])}
+      {row('textRoom', words('room', 'Hover text room'), number('textRoom'), words('room-chars', 'characters'), info('textRoom'))}
+      {infoText(['textRoom'])}
+        </Box>
+      )}
+      {settingsTab === 'buttons' && (
+        <Box key="tab-buttons" flexDirection="column" gap="md">
       {row('buttons', toggle('advisor', 'Advisor'), toggle('compact', 'Cache'), toggle('handover', 'Context window'))}
       {infoText(['advisor', 'compact', 'handover'])}
       {row('custom', toggle('custom', 'Custom'),
@@ -2575,6 +2781,10 @@ function settingsPane($: Engine, ui: any, found: string[]) {
             $.clock.after(0, () => void saveSettings($, { advisorModel: model }))
           }} />
         )))}
+        </Box>
+      )}
+      {settingsTab === 'thumb' && (
+        <Box key="tab-thumb" flexDirection="column" gap="md">
       {row('thumb', toggle('thumb', 'Thumb', thumbGlyph),
         settings.thumb && words('sends', 'sends'),
         settings.thumb && (
@@ -2583,11 +2793,91 @@ function settingsPane($: Engine, ui: any, found: string[]) {
         ),
         settings.thumb && flag(now),
         settings.thumb && (
+          <Button key="translate" label={isTranslating ? 'Translating…' : 'Translate to ' + LANGUAGE_NAMES[now]} onPress={() => $.clock.after(0, () => void translateAnswers($))} />
+        ),
+        settings.thumb && (
           <Button key="language-open" plain dimColor label={LANGUAGE_NAMES[now] + (isChoosingLanguage ? '  ▴' : '  ▾')} onPress={() => {
             isChoosingLanguage = !isChoosingLanguage
             $.ui.invalidate('ui.render')
           }} />
         ))}
+      {settings.thumb && (
+        <Box key="answers" flexDirection="column" gap="xs">
+          {row('h-answers', <Text key="t" bold>Answers (right click on the thumb)</Text>,
+            <Button key="answers-reset" plain dimColor label="↺ defaults" onPress={() => $.clock.after(0, () => void saveSettings($, { answerItems: [] }))} />)}
+          {answerList().map((one, i) => {
+            const text = draftText.get(i) ?? (one.text.trim() || one.name.trim())
+            const isLong = isLongAnswer(text)
+            const name = draftName.get(i) ?? one.name
+            // A long answer shows its short name; the text is folded away until the arrow opens it (a name is asked for first).
+            const isUnfolded = isLong && (openedAnswers.has(i) || name.trim() === '')
+            const textField = (
+              <Box key={'box-text-' + i} width={52} flexShrink={0}>
+                <Input key={'answer-text-' + i + '-' + draftRound} value={text} rows={isLong ? 3 : 1} submitLabel=""
+                  onInput={(value: string) => {
+                    const was = isLongAnswer(draftText.get(i) ?? text)
+                    draftText.set(i, value)
+                    answersSoon($)
+                    if (was !== isLongAnswer(value)) $.ui.invalidate('ui.render')
+                  }}
+                  onSubmit={(value: string) => {
+                    draftText.set(i, value)
+                    $.clock.after(0, () => void commitAnswers($))
+                  }} />
+              </Box>
+            )
+            return (
+              <Box key={'answer-' + i} flexDirection="column" gap="xs" marginBottom="sm">
+                {isLong && row('answer-name-' + i,
+                  <Box key={'box-name-' + i} width={40} flexShrink={0}>
+                    <Input key={'answer-name-' + i + '-' + draftRound} value={name} placeholder="short name for the list" submitLabel=""
+                      onInput={(value: string) => {
+                        draftName.set(i, value)
+                        answersSoon($)
+                      }}
+                      onSubmit={(value: string) => {
+                        draftName.set(i, value)
+                        $.clock.after(0, () => void commitAnswers($))
+                      }} />
+                  </Box>,
+                  <Button key={'answer-fold-' + i} plain dimColor label={isUnfolded ? '▴' : '▾'} onPress={() => {
+                    if (openedAnswers.has(i)) openedAnswers.delete(i)
+                    else openedAnswers.add(i)
+                    $.ui.invalidate('ui.render')
+                  }} />,
+                  <Button key={'answer-del-' + i} plain dimColor label="✕" onPress={() => $.clock.after(0, () => void saveAnswers($, currentList().filter((_, n) => n !== i)))} />)}
+                {!isLong && row('answer-short-' + i, textField,
+                  <Button key={'answer-del-' + i} plain dimColor label="✕" onPress={() => $.clock.after(0, () => void saveAnswers($, currentList().filter((_, n) => n !== i)))} />)}
+                {isLong && isUnfolded && textField}
+              </Box>
+            )
+          })}
+          {row('answer-add',
+            <Box key="box-answer-new-text" width={52} flexShrink={0}>
+              <Input key={'answer-new-text-' + draftRound} value={newAnswer.text} rows={isLongAnswer(newAnswer.text) ? 3 : 1} placeholder="+ a new answer" submitLabel=""
+                onInput={(value: string) => {
+                  const was = isLongAnswer(newAnswer.text)
+                  newAnswer.text = value
+                  if (was !== isLongAnswer(value)) $.ui.invalidate('ui.render')
+                }}
+                onSubmit={(value: string) => {
+                  newAnswer.text = value
+                  $.clock.after(0, () => void addAnswer($))
+                }} />
+            </Box>,
+            <Button key="answer-add-button" label="add" onPress={() => $.clock.after(0, () => void addAnswer($))} />)}
+          {isLongAnswer(newAnswer.text) && (
+            <Box key="box-answer-new-name" width={30} flexShrink={0}>
+              <Input key={'answer-new-name-' + draftRound} value={newAnswer.name} placeholder="short name for the list" submitLabel=""
+                onInput={(value: string) => { newAnswer.name = value }}
+                onSubmit={(value: string) => {
+                  newAnswer.name = value
+                  $.clock.after(0, () => void addAnswer($))
+                }} />
+            </Box>
+          )}
+        </Box>
+      )}
       {infoText(['thumb'])}
       {settings.thumb && isChoosingLanguage && (
         <Box key="languages" flexDirection="row" flexWrap="wrap" gap="md" marginLeft="md">
@@ -2602,11 +2892,10 @@ function settingsPane($: Engine, ui: any, found: string[]) {
           ))}
         </Box>
       )}
-      {row('textRoom', words('room', 'Hover text room'), number('textRoom'), words('room-chars', 'characters'), info('textRoom'))}
-      {infoText(['textRoom'])}
-
-      {Svg !== undefined && <Svg key="line" source={LINE} alt="line" height={1} />}
-      <Text bold>Timings</Text>
+        </Box>
+      )}
+      {settingsTab === 'timings' && (
+        <Box key="tab-timings" flexDirection="column" gap="md">
       {row('idle', words('idle-a', 'Auto-Compact after'), number('idleMinutes'), words('idle-b', 'idle min, if'), number('idlePercent'),
         words('idle-c', '% of the context are used'), info('idle'))}
       {infoText(['idle'])}
@@ -2620,6 +2909,8 @@ function settingsPane($: Engine, ui: any, found: string[]) {
       {row('renew', words('renew-a', 'Auto-Renew cache'), number('renewLead'), words('renew-b', 'min before, at most'), number('renewMax'),
         words('renew-c', 'times in a row'), info('renew'))}
       {infoText(['renew'])}
+        </Box>
+      )}
 
       <Text dimColor size="caption">{(platform === '' ? 'unknown' : platform) + (base === '' ? '' : ' · ' + base)}</Text>
     </Box>
